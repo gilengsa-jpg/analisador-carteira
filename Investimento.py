@@ -260,7 +260,7 @@ def _preco_proximo(serie: pd.Series, dt_alvo: datetime.date):
 
 @st.cache_data(ttl=1800, show_spinner="Consultando cotações de Ações, FIIs, Dólar, Bitcoin, Ouro e Renda Fixa...")
 def carregar_universo_12m(dt_ini: datetime.date, dt_fim: datetime.date, capital: float, selic_aa: float) -> pd.DataFrame:
-    tickers_web = [x["ticker"] for x in UNIVERSO_INVESTIMENTOS if x["taxa_fixa_aa"] is None]
+    tickers_web = [x["ticker"] for x in UNIVERSO_INVESTIMENTOS if x.get("taxa_fixa_aa") is None]
     raw = yf.download(
         tickers_web,
         start=(dt_ini - datetime.timedelta(days=12)).strftime("%Y-%m-%d"),
@@ -284,7 +284,7 @@ def carregar_universo_12m(dt_ini: datetime.date, dt_fim: datetime.date, capital:
     rows = []
     for item in UNIVERSO_INVESTIMENTOS:
         tk = item["ticker"]
-        if item["taxa_fixa_aa"] is not None:
+        if item.get("taxa_fixa_aa") is not None:
             # Renda Fixa calculada com base na taxa Selic configurada na barra lateral
             tx = selic_aa if tk == "TESOURO-SELIC" else (selic_aa * 0.86)
             p_ini = 1000.00
@@ -333,7 +333,7 @@ def carregar_universo_12m(dt_ini: datetime.date, dt_fim: datetime.date, capital:
         divs_rs = capital * (div_pct / 100.0)
         lucro_bruto_rs = ganho_cotas_rs + divs_rs
 
-        ir_rs = max(0.0, ganho_cotas_rs) * item["ir_ganho"] + max(0.0, divs_rs) * item["ir_provento"]
+        ir_rs = max(0.0, ganho_cotas_rs) * item.get("ir_ganho", 0.15) + max(0.0, divs_rs) * item.get("ir_provento", 0.0)
         lucro_liq_rs = lucro_bruto_rs - ir_rs
         ret_liq_pct = (lucro_liq_rs / capital * 100.0) if capital > 0 else 0.0
         montante_liq_rs = capital + lucro_liq_rs
