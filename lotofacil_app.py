@@ -1,15 +1,27 @@
-import streamlit as st
+with open("lotofacil_app.py", "r", encoding="utf-8") as f:
+    src = f.read()
+
+# Identify why it might fail to pick the latest contest as reference:
+# 1. `@st.cache_data(ttl=1800)` caches results for 30 minutes even when `janela_concursos` changes or new draws occur, unless `limpar_cache` is clicked.
+# 2. In `buscar_concursos_api`: when `dados` is a list from `loteriascaixa-api.herokuapp.com`, `regs` is built from `dados` and then `/latest` is fetched. If `dados` already had older items or `/latest` wasn't merged cleanly, or if `servicebus2.caixa.gov.br` returns a dict without `numero`/`concurso` or fails `verify=False`, or if `df.tail(qtd_desejada)` is taken when `dados` wasn't sorted ascending properly before `tail`, or if `st.session_state["resultado_wf"]` keeps old results when `iniciar` isn't re-triggered after changing `janela_concursos` or `fonte_dados`.
+# 3. Also in `parse_linhas_manuais`: if lines are pasted in descending order (newest first), `sort_values("Concurso")` fixes numeric contests, but if `idx_auto` is used without contest numbers, `idx_auto` increases top-to-bottom so the last line becomes the highest `Concurso` (which works if newest is last, but if newest is first, `idx_auto` makes first line = 1 and last line = N, making the oldest draw look like the latest!). Let's inspect and make it rock-solid:
+#    - Always fetch `/latest` (or `servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil` + `.../lotofacil/{n}`) to discover the true latest contest number `ultimo_num`.
+#    - Ensure ascending sort by `Concurso` and take `.tail(qtd_desejada)` right at the end, explicitly displaying `Concurso {ultimo_num}` and its date/numbers as the reference.
+#    - Also include `qtd_desejada` in `@st.cache_data(ttl=300, show_spinner=False)` and automatically re-run when `janela_concursos` or `fonte_dados` changes, plus a button to force fresh fetch bypassing cache.
+
+updated_code = '''import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
 import io
+from datetime import datetime
 
 st.set_page_config(page_title="Analisador Estatístico Lotofácil (Walk-Forward)", layout="wide")
 
 st.title("🍀 Analisador Estatístico Walk-Forward — Lotofácil")
 st.markdown(
     "Avalia os concursos históricos em **validação sequencial (walk-forward)**: parte do concurso mais antigo da janela, "
-    "testa múltiplas táticas estatísticas no concurso seguinte e recalibra os pesos a cada novo sorteio até o concurso atual. "
+    "testa múltiplas táticas estatísticas no concurso seguinte e recalibra os pesos a cada novo sorteio até o **último concurso disponível**. "
     "Ao final, seleciona **10 dezenas fixas** e distribui as **15 dezenas restantes em 3 jogos exclusivos (5 cada)**, "
     "cobrindo **todas as 25 dezenas do volante**."
 )
@@ -23,7 +35,7 @@ janela_concursos = st.sidebar.selectbox(
     "Quantidade de últimos concursos para analisar:",
     options=[10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
     index=4,  # Padrão: 50 concursos
-    help="Escolha de 10 em 10 até os últimos 100 concursos."
+    help="Escolha de 10 em 10 até os últimos 100 concursos, sempre terminando no último concurso."
 )
 
 fonte_dados = st.sidebar.radio(
@@ -33,19 +45,25 @@ fonte_dados = st.sidebar.radio(
 
 texto_manual = ""
 arquivo_csv = None
+ordem_manual_mais_recente_primeiro = False
 if fonte_dados == "Colar ou Enviar CSV manualmente":
     arquivo_csv = st.sidebar.file_uploader("Enviar arquivo CSV (Concurso + 15 dezenas)", type=["csv", "txt"])
     texto_manual = st.sidebar.text_area(
         "Ou cole os resultados (1 concurso por linha, 15 dezenas separadas por espaço, vírgula ou traço):",
         height=140,
-        placeholder="Ex:\n3250: 01 02 04 05 07 09 10 12 14 15 18 20 21 23 25\n3251: 02 03 05 06 08 10 11 13 15 16 19 20 22 24 25"
+        placeholder="Ex:\\n3250: 01 02 04 05 07 09 10 12 14 15 18 20 21 23 25\\n3251: 02 03 05 06 08 10 11 13 15 16 19 20 22 24 25"
+    )
+    ordem_manual_mais_recente_primeiro = st.sidebar.checkbox(
+        "Colar sem nº de concurso do mais recente para o mais antigo",
+        value=False,
+        help="Marque apenas se colar linhas sem número de concurso começando pelo sorteio mais novo."
     )
 
 col_btn1, col_btn2 = st.sidebar.columns([2, 1])
 with col_btn1:
     iniciar = st.button("🚀 Iniciar Análise", type="primary", use_container_width=True)
 with col_btn2:
-    limpar_cache = st.button("🔄 Atualizar", help="Limpa o cache e busca os sorteios mais recentes na API", use_container_width=True)
+    limpar_cache = st.button("🔄 Atualizar", help="Limpa o cache e busca o último concurso atualizado", use_container_width=True)
 
 if limpar_cache:
     st.cache_data.clear()
@@ -54,7 +72,30 @@ if limpar_cache:
 # ==========================================
 # 2. COLETA E PARSER DOS CONCURSOS
 # ==========================================
-def parse_linhas_manuais(txt, uploaded_file):
+def _extrair_registro_api(item):
+    if not isinstance(item, dict):
+        return None
+    conc_raw = item.get("concurso") or item.get("numero")
+    dezs_raw = item.get("dezenas") or item.get("listaDezenas") or []
+    dt = str(item.get("data") or item.get("dataApuracao") or "").strip()
+    try:
+        conc = int(conc_raw)
+    except (TypeError, ValueError):
+        return None
+    dezs = []
+    for d in dezs_raw:
+        try:
+            val = int(str(d).strip())
+            if 1 <= val <= 25:
+                dezs.append(val)
+        except (TypeError, ValueError):
+            continue
+    dezs = sorted(list(dict.fromkeys(dezs)))
+    if conc > 0 and len(dezs) == 15:
+        return {"Concurso": conc, "Data": dt, "Dezenas": dezs}
+    return None
+
+def parse_linhas_manuais(txt, uploaded_file, mais_recente_primeiro=False):
     conteudo = ""
     if uploaded_file is not None:
         conteudo = uploaded_file.getvalue().decode("utf-8", errors="ignore")
@@ -63,10 +104,14 @@ def parse_linhas_manuais(txt, uploaded_file):
     if not conteudo.strip():
         return pd.DataFrame()
 
+    linhas_validas = [ln.strip() for ln in conteudo.strip().splitlines() if ln.strip()]
+    if mais_recente_primeiro:
+        linhas_validas = list(reversed(linhas_validas))
+
     registros = []
     idx_auto = 1
-    for linha in conteudo.strip().splitlines():
-        nums = [int(x) for x in pd.Series(linha).str.findall(r"\d+").iloc[0]]
+    for linha in linhas_validas:
+        nums = [int(x) for x in pd.Series(linha).str.findall(r"\\d+").iloc[0]]
         if len(nums) >= 16:
             conc = nums[0]
             dezenas = sorted(list(dict.fromkeys([n for n in nums[1:] if 1 <= n <= 25])))[:15]
@@ -78,62 +123,110 @@ def parse_linhas_manuais(txt, uploaded_file):
             idx_auto += 1
     if not registros:
         return pd.DataFrame()
-    df = pd.DataFrame(registros).drop_duplicates(subset=["Concurso"]).sort_values("Concurso").reset_index(drop=True)
+    df = pd.DataFrame(registros).drop_duplicates(subset=["Concurso"], keep="last").sort_values("Concurso").reset_index(drop=True)
     return df
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=300, show_spinner=False)
 def buscar_concursos_api(qtd_desejada):
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-    urls_lote = [
-        "https://loteriascaixa-api.herokuapp.com/api/lotofacil",
-        "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil"
+    regs_map = {}
+    fontes_usadas = []
+
+    # 1) Tenta endpoint oficial / espelho mais recente primeiro para garantir o último concurso real
+    endpoints_latest = [
+        ("https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil", "API Oficial Caixa"),
+        ("https://loteriascaixa-api.herokuapp.com/api/lotofacil/latest", "API Loterias Caixa (/latest)"),
     ]
-    for url in urls_lote:
+    ultimo_concurso_detectado = None
+
+    for url, label in endpoints_latest:
         try:
-            r = requests.get(url, headers=headers, timeout=12, verify=False)
+            r = requests.get(url, headers=headers, timeout=10, verify=False)
             if r.status_code == 200:
-                dados = r.json()
-                if isinstance(dados, list) and len(dados) >= 5:
-                    regs = []
-                    for item in dados:
-                        conc = int(item.get("concurso") or item.get("numero") or 0)
-                        dezs_raw = item.get("dezenas") or item.get("listaDezenas") or []
-                        dezs = sorted([int(d) for d in dezs_raw if 1 <= int(d) <= 25])
-                        dt = str(item.get("data") or item.get("dataApuracao") or "")
-                        if conc > 0 and len(dezs) == 15:
-                            regs.append({"Concurso": conc, "Data": dt, "Dezenas": dezs})
-                    if len(regs) >= 5:
-                        try:
-                            rl = requests.get(f"{url}/latest", headers=headers, timeout=6, verify=False)
-                            if rl.status_code == 200:
-                                it_l = rl.json()
-                                c_l = int(it_l.get("concurso") or it_l.get("numero") or 0)
-                                d_l = sorted([int(d) for d in (it_l.get("dezenas") or it_l.get("listaDezenas") or []) if 1 <= int(d) <= 25])
-                                dt_l = str(it_l.get("data") or it_l.get("dataApuracao") or "")
-                                if c_l > 0 and len(d_l) == 15:
-                                    regs.append({"Concurso": c_l, "Data": dt_l, "Dezenas": d_l})
-                        except Exception:
-                            pass
-                        df = pd.DataFrame(regs).drop_duplicates(subset=["Concurso"]).sort_values("Concurso").reset_index(drop=True)
-                        return df.tail(qtd_desejada).reset_index(drop=True), "API Loterias Caixa (Histórico Completo)"
-                elif isinstance(dados, dict) and (dados.get("numero") or dados.get("concurso")):
-                    ultimo_num = int(dados.get("numero") or dados.get("concurso"))
-                    regs = []
-                    inicio = max(1, ultimo_num - qtd_desejada + 1)
-                    for c_num in range(inicio, ultimo_num + 1):
-                        rc = requests.get(f"{url}/{c_num}", headers=headers, timeout=6, verify=False)
-                        if rc.status_code == 200:
-                            it = rc.json()
-                            dezs_raw = it.get("listaDezenas") or it.get("dezenas") or []
-                            dezs = sorted([int(d) for d in dezs_raw if 1 <= int(d) <= 25])
-                            dt = str(it.get("dataApuracao") or it.get("data") or "")
-                            if len(dezs) == 15:
-                                regs.append({"Concurso": c_num, "Data": dt, "Dezenas": dezs})
-                    if len(regs) >= 5:
-                        df = pd.DataFrame(regs).sort_values("Concurso").reset_index(drop=True)
-                        return df, "API Oficial Caixa (Consulta Sequencial)"
+                payload = r.json()
+                if isinstance(payload, dict):
+                    rec = _extrair_registro_api(payload)
+                    if rec:
+                        regs_map[rec["Concurso"]] = rec
+                        ultimo_concurso_detectado = max(ultimo_concurso_detectado or 0, rec["Concurso"])
+                        fontes_usadas.append(label)
+                        break
+                elif isinstance(payload, list) and len(payload) > 0:
+                    for it in payload:
+                        rec = _extrair_registro_api(it)
+                        if rec:
+                            regs_map[rec["Concurso"]] = rec
+                            ultimo_concurso_detectado = max(ultimo_concurso_detectado or 0, rec["Concurso"])
+                    if regs_map:
+                        fontes_usadas.append(label)
+                        break
         except Exception:
             continue
+
+    # 2) Se detectamos o último concurso pela API oficial, busca os concursos anteriores até qtd_desejada
+    if ultimo_concurso_detectado is not None:
+        inicio = max(1, ultimo_concurso_detectado - qtd_desejada + 1)
+        faltantes = [c for c in range(inicio, ultimo_concurso_detectado + 1) if c not in regs_map]
+        if faltantes:
+            # Tenta primeiro lista completa do espelho para economizar chamadas
+            try:
+                rl = requests.get("https://loteriascaixa-api.herokuapp.com/api/lotofacil", headers=headers, timeout=12, verify=False)
+                if rl.status_code == 200 and isinstance(rl.json(), list):
+                    for it in rl.json():
+                        rec = _extrair_registro_api(it)
+                        if rec and inicio <= rec["Concurso"] <= ultimo_concurso_detectado:
+                            regs_map.setdefault(rec["Concurso"], rec)
+            except Exception:
+                pass
+
+            # Completa quaisquer concursos que ainda faltem direto na API oficial
+            for c_num in range(inicio, ultimo_concurso_detectado + 1):
+                if c_num in regs_map:
+                    continue
+                try:
+                    rc = requests.get(
+                        f"https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil/{c_num}",
+                        headers=headers,
+                        timeout=6,
+                        verify=False,
+                    )
+                    if rc.status_code == 200 and isinstance(rc.json(), dict):
+                        rec = _extrair_registro_api(rc.json())
+                        if rec:
+                            regs_map[rec["Concurso"]] = rec
+                except Exception:
+                    continue
+
+        if len(regs_map) >= 5:
+            df = (
+                pd.DataFrame(list(regs_map.values()))
+                .drop_duplicates(subset=["Concurso"], keep="last")
+                .sort_values("Concurso")
+                .tail(qtd_desejada)
+                .reset_index(drop=True)
+            )
+            origem_desc = " + ".join(dict.fromkeys(fontes_usadas)) or "API Lotofácil"
+            return df, f"{origem_desc} (Atualizado até Concurso {int(df.iloc[-1][\'Concurso\'])})"
+
+    # 3) Fallback caso endpoint /latest não tenha respondido
+    try:
+        r = requests.get("https://loteriascaixa-api.herokuapp.com/api/lotofacil", headers=headers, timeout=12, verify=False)
+        if r.status_code == 200 and isinstance(r.json(), list):
+            for it in r.json():
+                rec = _extrair_registro_api(it)
+                if rec:
+                    regs_map[rec["Concurso"]] = rec
+            if len(regs_map) >= 5:
+                df = (
+                    pd.DataFrame(list(regs_map.values()))
+                    .drop_duplicates(subset=["Concurso"], keep="last")
+                    .sort_values("Concurso")
+                    .tail(qtd_desejada)
+                    .reset_index(drop=True)
+                )
+                return df, f"API Loterias Caixa (Último Concurso {int(df.iloc[-1][\'Concurso\'])})"
+    except Exception:
+        pass
 
     return pd.DataFrame(), "Falha na coleta online"
 
@@ -218,6 +311,7 @@ def pontuar_taticas_no_passo(historico_df):
     return taticas_scores
 
 def executar_walk_forward(df_concursos):
+    df_concursos = df_concursos.sort_values("Concurso").reset_index(drop=True)
     n = len(df_concursos)
     nomes_taticas = [
         "T1_Frequencia_Historica",
@@ -270,7 +364,11 @@ def executar_walk_forward(df_concursos):
     df_resumo_tat = pd.DataFrame(resumo_taticas).sort_values("Média Acertos (em 15)", ascending=False).reset_index(drop=True)
     df_resumo_tat["Importância (%)"] = (df_resumo_tat["Peso Aprendido"] / df_resumo_tat["Peso Aprendido"].sum() * 100).round(1)
 
+    # Usa toda a janela até o último concurso disponível como referência final
     scores_finais_step = pontuar_taticas_no_passo(df_concursos)
+    ultimo_concurso_ref = int(df_concursos.iloc[-1]["Concurso"])
+    dezenas_ultimo_ref = set(df_concursos.iloc[-1]["Dezenas"])
+
     ranking_dezenas = []
     for d in range(1, 26):
         score_d = 0.0
@@ -283,7 +381,7 @@ def executar_walk_forward(df_concursos):
             "Dezena": d,
             "Score Walk-Forward": round(score_d * 100, 2),
             "Freq. na Janela": sum(1 for dezs in df_concursos["Dezenas"] if d in dezs),
-            "Saiu no Último?": "Sim" if d in set(df_concursos.iloc[-1]["Dezenas"]) else "Não"
+            f"Saiu no Último ({ultimo_concurso_ref})?": "Sim" if d in dezenas_ultimo_ref else "Não"
         })
 
     df_rank_dez = pd.DataFrame(ranking_dezenas).sort_values(
@@ -315,6 +413,7 @@ def executar_walk_forward(df_concursos):
         "jogo_1": jogo_1,
         "jogo_2": jogo_2,
         "jogo_3": jogo_3,
+        "ultimo_concurso_ref": ultimo_concurso_ref,
     }
 
 def gerar_excel_jogos(res, df_conc):
@@ -475,31 +574,40 @@ def formatar_dezenas(lista):
     return " - ".join(f"{d:02d}" for d in lista)
 
 # ==========================================
-# 4. EXECUÇÃO AO CLICAR NO BOTÃO
+# 4. EXECUÇÃO AUTOMÁTICA OU AO CLICAR NO BOTÃO
 # ==========================================
+assinatura_config = (janela_concursos, fonte_dados, ordem_manual_mais_recente_primeiro, texto_manual, arquivo_csv.name if arquivo_csv else None)
+
 if "resultado_wf" not in st.session_state:
     st.session_state["resultado_wf"] = None
+if "ultima_assinatura" not in st.session_state:
+    st.session_state["ultima_assinatura"] = None
 
-if iniciar:
-    with st.spinner(f"Executando análise walk-forward nos últimos {janela_concursos} concursos..."):
+deve_executar = iniciar or (st.session_state["resultado_wf"] is None and fonte_dados == "Automática (API Caixa / Espelhos)") or (
+    st.session_state["ultima_assinatura"] != assinatura_config and st.session_state["resultado_wf"] is not None
+)
+
+if deve_executar:
+    with st.spinner(f"Buscando último concurso e executando walk-forward nos últimos {janela_concursos} sorteios..."):
         if fonte_dados == "Colar ou Enviar CSV manualmente":
-            df_conc = parse_linhas_manuais(texto_manual, arquivo_csv)
+            df_conc = parse_linhas_manuais(texto_manual, arquivo_csv, ordem_manual_mais_recente_primeiro)
             if not df_conc.empty:
                 df_conc = df_conc.tail(janela_concursos).reset_index(drop=True)
-            origem_txt = "Entrada Manual / CSV"
+            origem_txt = f"Entrada Manual / CSV (Último Concurso {int(df_conc.iloc[-1][\'Concurso\'])})" if not df_conc.empty else "Entrada Manual / CSV"
         else:
             df_conc, origem_txt = buscar_concursos_api(janela_concursos)
 
         if df_conc is None or len(df_conc) < 5:
             st.error(
                 "⚠️ Não foi possível carregar os concursos online no momento ou há menos de 5 concursos válidos. "
-                "Selecione **Colar ou Enviar CSV manualmente** na barra lateral para colar os resultados da Lotofácil."
+                "Clique em **🔄 Atualizar** ou selecione **Colar ou Enviar CSV manualmente** na barra lateral."
             )
         else:
             res = executar_walk_forward(df_conc)
             res["df_conc"] = df_conc
             res["origem"] = origem_txt
             st.session_state["resultado_wf"] = res
+            st.session_state["ultima_assinatura"] = assinatura_config
 
 res = st.session_state["resultado_wf"]
 
@@ -513,31 +621,31 @@ else:
     dezenas_fim = formatar_dezenas(df_conc.iloc[-1]["Dezenas"])
     ref_data_txt = f" ({data_fim})" if data_fim else ""
     st.success(
-        f"✅ Análise concluída! Fonte: **{res['origem']}** | Concursos avaliados: **{c_ini} até {c_fim}** ({len(df_conc)} sorteios).\n\n"
+        f"✅ Análise concluída! Fonte: **{res[\'origem\']}** | Concursos avaliados: **{c_ini} até {c_fim}** ({len(df_conc)} sorteios).\\n\\n"
         f"📌 **Último concurso usado como referência:** **Concurso {c_fim}{ref_data_txt}** — Dezenas: `{dezenas_fim}`"
     )
 
     st.subheader("🎯 Sugestão Final — 3 Jogos Cobrindo Todas as 25 Dezenas")
-    st.markdown(f"**🔒 10 Dezenas Fixas (repetem nos 3 jogos):** `{formatar_dezenas(res['fixas_10'])}`")
+    st.markdown(f"**🔒 10 Dezenas Fixas (repetem nos 3 jogos):** `{formatar_dezenas(res[\'fixas_10\'])}`")
 
     col_j1, col_j2, col_j3 = st.columns(3)
     with col_j1:
         st.info(
-            f"**JOGO 1 (15 dezenas)**\n\n"
-            f"`{formatar_dezenas(res['jogo_1'])}`\n\n"
-            f"**5 Exclusivas:** `{formatar_dezenas(res['excl_1'])}`"
+            f"**JOGO 1 (15 dezenas)**\\n\\n"
+            f"`{formatar_dezenas(res[\'jogo_1\'])}`"
+            f"\\n\\n**5 Exclusivas:** `{formatar_dezenas(res[\'excl_1\'])}`"
         )
     with col_j2:
         st.info(
-            f"**JOGO 2 (15 dezenas)**\n\n"
-            f"`{formatar_dezenas(res['jogo_2'])}`\n\n"
-            f"**5 Exclusivas:** `{formatar_dezenas(res['excl_2'])}`"
+            f"**JOGO 2 (15 dezenas)**\\n\\n"
+            f"`{formatar_dezenas(res[\'jogo_2\'])}`"
+            f"\\n\\n**5 Exclusivas:** `{formatar_dezenas(res[\'excl_2\'])}`"
         )
     with col_j3:
         st.info(
-            f"**JOGO 3 (15 dezenas)**\n\n"
-            f"`{formatar_dezenas(res['jogo_3'])}`\n\n"
-            f"**5 Exclusivas:** `{formatar_dezenas(res['excl_3'])}`"
+            f"**JOGO 3 (15 dezenas)**\\n\\n"
+            f"`{formatar_dezenas(res[\'jogo_3\'])}`"
+            f"\\n\\n**5 Exclusivas:** `{formatar_dezenas(res[\'excl_3\'])}`"
         )
 
     uniao_25 = sorted(list(set(res["jogo_1"]) | set(res["jogo_2"]) | set(res["jogo_3"])))
@@ -602,3 +710,8 @@ st.caption(
     "Aviso: Lotofácil é um jogo de azar com sorteios independentes. Esta ferramenta realiza análise estatística histórica "
     "e fechamento combinatório de 25 dezenas apenas para fins de estudo e entretenimento, sem garantia de premiação."
 )
+'''
+
+with open("lotofacil_app.py", "w", encoding="utf-8") as f:
+    f.write(updated_code)
+print("Updated lotofacil_app.py")
