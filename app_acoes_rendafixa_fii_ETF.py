@@ -282,6 +282,69 @@ def extrair_df_ticker(raw_df, tk, n_tickers):
         return pd.DataFrame()
     return raw_df.dropna(how="all") if n_tickers == 1 else pd.DataFrame()
 
+def calcular_retroativo_12m_series(close_series, divs_series, cap_ref, aliq_gc, aliq_div, fx_series=None):
+    """
+    Simula aplicação feita há exatamente 12 meses (365 dias / 12 meses calendário)
+    e retorna (valor_hoje_bruto, impostos_pagos, valor_hoje_liq, lucro_bruto, lucro_liq).
+    """
+    if close_series is None or close_series.empty or len(close_series) < 2:
+        return cap_ref, 0.0, cap_ref, 0.0, 0.0
+
+    data_hoje = close_series.index[-1]
+    data_12m = data_hoje - pd.DateOffset(months=12)
+
+    pos = close_series.index.searchsorted(data_12m)
+    if pos >= len(close_series):
+        pos = len(close_series) - 1
+    data_entrada = close_series.index[pos]
+    preco_entrada = float(close_series.iloc[pos])
+    preco_hoje = float(close_series.iloc[-1])
+
+    if preco_entrada <= 0:
+        return cap_ref, 0.0, cap_ref, 0.0, 0.0
+
+    if fx_series is not None and not fx_series.empty:
+        pos_fx = fx_series.index.searchsorted(data_entrada)
+        if pos_fx >= len(fx_series):
+            pos_fx = len(fx_series) - 1
+        fx_entrada = float(fx_series.iloc[pos_fx])
+        fx_hoje = float(fx_series.iloc[-1])
+        if fx_entrada <= 0:
+            fx_entrada, fx_hoje = 1.0, 1.0
+        valor_hoje_cota_bruto = cap_ref * ((preco_hoje / preco_entrada) * (fx_hoje / fx_entrada))
+        fx_medio = (fx_entrada + fx_hoje) / 2.0
+    else:
+        fx_medio = 1.0
+        valor_hoje_cota_bruto = cap_ref * (preco_hoje / preco_entrada)
+
+    gc_bruto = valor_hoje_cota_bruto - cap_ref
+    ir_gc = max(0.0, gc_bruto) * (aliq_gc / 100.0)
+
+    div_bruto = 0.0
+    if divs_series is not None and not divs_series.empty:
+        idx_d = divs_series.index
+        dt_ini_cmp = data_entrada
+        dt_fim_cmp = data_hoje
+        if idx_d.tz is not None and dt_ini_cmp.tz is None:
+            dt_ini_cmp = dt_ini_cmp.tz_localize(idx_d.tz)
+            dt_fim_cmp = dt_fim_cmp.tz_localize(idx_d.tz)
+        elif idx_d.tz is None and dt_ini_cmp.tz is not None:
+            dt_ini_cmp = dt_ini_cmp.tz_localize(None)
+            dt_fim_cmp = dt_fim_cmp.tz_localize(None)
+        divs_periodo = float(divs_series[(idx_d > dt_ini_cmp) & (idx_d <= dt_fim_cmp)].sum())
+        if divs_periodo > 0:
+            qtd_teorica = cap_ref / preco_entrada
+            div_bruto = qtd_teorica * divs_periodo * fx_medio
+
+    ir_div = max(0.0, div_bruto) * (aliq_div / 100.0)
+    impostos_pagos = ir_gc + ir_div
+    valor_hoje_bruto = valor_hoje_cota_bruto + div_bruto
+    valor_hoje_liq = valor_hoje_bruto - impostos_pagos
+    lucro_bruto = valor_hoje_bruto - cap_ref
+    lucro_liq = valor_hoje_liq - cap_ref
+    return valor_hoje_bruto, impostos_pagos, valor_hoje_liq, lucro_bruto, lucro_liq
+
+
 # ==========================================
 # 4. MOTORES DE ANÁLISE
 # ==========================================
@@ -369,6 +432,17 @@ def avaliar_acoes(tickers, w_fund, w_tend, w_risco, w_liq, block_ob, req_up, cap
             _, desc_ir_hoje, lucro_liq_hoje = calcular_venda_hoje_series(
                 close_unadj, divs_a, cap_ref, meses_ref, aliq_gc_acao, aliq_div_acao
             )
+            val_12m_bruto, ir_12m_pago, val_12m_liq, lucro_12m_bruto, lucro_12m_liq = calcular_retroativo_12m_series(
+                close_unadj, divs_a, cap_ref, aliq_gc_acao, aliq_div_acao,
+                fx_series=None
+            )
+            if converter_usd and not tk.endswith(".SA"):
+                val_12m_bruto = cap_ref * ((preco_brl / max(float(close.iloc[close.index.searchsorted(close.index[-1] - pd.DateOffset(months=12))]) * fx_usd_brl, 1e-9)) if len(close) > 1 else 1.0)
+                # Usa série convertida já em BRL para consistência cambial
+                close_brl_series = close_unadj * fx_usd_brl
+                val_12m_bruto, ir_12m_pago, val_12m_liq, lucro_12m_bruto, lucro_12m_liq = calcular_retroativo_12m_series(
+                    close_brl_series, divs_a * fx_usd_brl, cap_ref, aliq_gc_acao, aliq_div_acao
+                )
 
             regs.append({
                 "Ticker": tk,
@@ -382,6 +456,9 @@ def avaliar_acoes(tickers, w_fund, w_tend, w_risco, w_liq, block_ob, req_up, cap
                 f"Desconto Impostos Venda Hoje {meses_ref}m (R$)": round(desc_ir_hoje, 2),
                 f"Lucro Líq. Venda Hoje {meses_ref}m (R$)": round(lucro_liq_hoje, 2),
                 f"Lucro Líq. {meses_ref}m (R$)": round(lucro_liq_rs, 2),
+                "Hoje Bruto 12m (R$)": round(val_12m_bruto, 2),
+                "Impostos 12m (R$)": round(ir_12m_pago, 2),
+                "Hoje Líq. 12m (R$)": round(val_12m_liq, 2),
                 "P/L": round(fund["P/L"], 1) if not np.isnan(fund["P/L"]) else None,
                 "ROE (%)": round(fund["ROE (%)"], 1) if not np.isnan(fund["ROE (%)"]) else None,
                 "DY (%)": round(fund["DY (%)"], 1) if not np.isnan(fund["DY (%)"]) else None,
@@ -458,6 +535,11 @@ def avaliar_etfs(tickers, cap_ref, meses_ref, aliq_gc, aliq_div, fx_usd_brl):
             _, desc_ir_hoje, lucro_liq_hoje = calcular_venda_hoje_series(
                 close_unadj, divs, cap_ref, meses_ref, aliq_gc, aliq_div_ef
             )
+            close_etf_brl = close_unadj * fator_fx
+            divs_etf_brl = divs * fator_fx if divs is not None and not divs.empty else divs
+            val_12m_bruto, ir_12m_pago, val_12m_liq, _, _ = calcular_retroativo_12m_series(
+                close_etf_brl, divs_etf_brl, cap_ref, aliq_gc, aliq_div_ef
+            )
 
             sc_ret = float(np.clip(50.0 + ret_a * 2.0 + sharpe * 15.0, 0.0, 100.0))
             sc_estab = float(np.clip(100.0 - max(0.0, (vol_a - 12.0) * 2.0) - abs(min(0.0, dd_180)) * 1.2, 0.0, 100.0))
@@ -474,6 +556,9 @@ def avaliar_etfs(tickers, cap_ref, meses_ref, aliq_gc, aliq_div, fx_usd_brl):
                 f"Desconto Impostos Venda Hoje {meses_ref}m (R$)": round(desc_ir_hoje, 2),
                 f"Lucro Líq. Venda Hoje {meses_ref}m (R$)": round(lucro_liq_hoje, 2),
                 f"Lucro Líq. {meses_ref}m (R$)": round(lucro_liq_etf, 2),
+                "Hoje Bruto 12m (R$)": round(val_12m_bruto, 2),
+                "Impostos 12m (R$)": round(ir_12m_pago, 2),
+                "Hoje Líq. 12m (R$)": round(val_12m_liq, 2),
                 "Vol. Anual (%)": round(vol_a, 1),
                 "Drawdown 180d (%)": round(dd_180, 1),
                 "IFR (14d)": round(rsi, 1),
@@ -541,6 +626,9 @@ def avaliar_fiis(tickers, cap_ref, meses_ref, aliq_gc, aliq_div):
             _, desc_ir_hoje, lucro_liq_hoje = calcular_venda_hoje_series(
                 close_unadj, divs, cap_ref, meses_ref, aliq_gc, aliq_div
             )
+            val_12m_bruto, ir_12m_pago, val_12m_liq, _, _ = calcular_retroativo_12m_series(
+                close_unadj, divs, cap_ref, aliq_gc, aliq_div
+            )
 
             sc_renda = float(np.clip(((dy_12m - 4.0) / 10.0) * 100.0, 0.0, 100.0)) if not np.isnan(dy_12m) else 60.0
             sc_estab = float(np.clip(100.0 - max(0.0, (vol_a - 12.0) * 2.5) - abs(min(0.0, dd_180)) * 1.2, 0.0, 100.0))
@@ -556,6 +644,9 @@ def avaliar_fiis(tickers, cap_ref, meses_ref, aliq_gc, aliq_div):
                 f"Desconto Impostos Venda Hoje {meses_ref}m (R$)": round(desc_ir_hoje, 2),
                 f"Lucro Líq. Venda Hoje {meses_ref}m (R$)": round(lucro_liq_hoje, 2),
                 f"Lucro Líq. {meses_ref}m (R$)": round(lucro_liq_fii, 2),
+                "Hoje Bruto 12m (R$)": round(val_12m_bruto, 2),
+                "Impostos 12m (R$)": round(ir_12m_pago, 2),
+                "Hoje Líq. 12m (R$)": round(val_12m_liq, 2),
                 "Vol. Anual (%)": round(vol_a, 1),
                 "Drawdown 180d (%)": round(dd_180, 1),
                 "MM21 (R$)": round(mm21, 2)
@@ -593,6 +684,13 @@ def avaliar_renda_fixa(df_rf, selic_ref, ipca_ref, cap_ref, meses_ref):
             lucro_liq_hoje = lucro_bruto - desc_ir_hoje
 
             taxa_liq_ef = ((1.0 + lucro_liq / cap_ref) ** (12.0 / max(meses_ref, 1)) - 1.0) * 100.0 if cap_ref > 0 else 0.0
+
+            # Retroativo exato de 12 meses (365 dias -> 17.5% IR regressivo se não isento)
+            bruto_12m = cap_ref * (1.0 + taxa_b / 100.0)
+            lucro_12m_rf = bruto_12m - cap_ref
+            aliq_12m_rf = 0.0 if isento else aliquota_ir_regressiva(365)
+            ir_12m_rf = max(0.0, lucro_12m_rf) * aliq_12m_rf
+            liq_12m_rf = bruto_12m - ir_12m_rf
             ganho_real = ((1.0 + taxa_liq_ef / 100.0) / (1.0 + ipca_ref / 100.0) - 1.0) * 100.0
 
             sc_ret = float(np.clip(((taxa_liq_ef - (selic_ref * 0.65)) / 8.0) * 100.0, 0.0, 100.0))
@@ -611,6 +709,9 @@ def avaliar_renda_fixa(df_rf, selic_ref, ipca_ref, cap_ref, meses_ref):
                 f"Lucro Líq. {meses_ref}m (R$)": round(lucro_liq, 2),
                 "Taxa Líq. (% a.a.)": round(taxa_liq_ef, 2),
                 "Ganho Real (% a.a.)": round(ganho_real, 2),
+                "Hoje Bruto 12m (R$)": round(bruto_12m, 2),
+                "Impostos 12m (R$)": round(ir_12m_rf, 2),
+                "Hoje Líq. 12m (R$)": round(liq_12m_rf, 2),
                 "Liquidez (dias)": int(liq_d)
             })
         except Exception:
@@ -804,6 +905,9 @@ with aba_resumo:
                 col_desc_ir_hoje: round(float(r[col_desc_ir_hoje]) * fator, 2),
                 col_venda_hoje: round(float(r[col_venda_hoje]) * fator, 2),
                 col_lucro: round(float(r[col_lucro]) * fator, 2),
+                "Hoje Bruto 12m (R$)": round(float(r["Hoje Bruto 12m (R$)"]) * fator, 2),
+                "Impostos 12m (R$)": round(float(r["Impostos 12m (R$)"]) * fator, 2),
+                "Hoje Líq. 12m (R$)": round(float(r["Hoje Líq. 12m (R$)"]) * fator, 2),
             })
 
         df_unif = pd.DataFrame(linhas_unif)
@@ -814,6 +918,11 @@ with aba_resumo:
         m3.metric("Impostos (Venda Hoje)", f"R$ {df_unif[col_desc_ir_hoje].sum():,.2f}")
         m4.metric("Líq. Venda Hoje", f"R$ {df_unif[col_venda_hoje].sum():,.2f}")
         m5.metric(f"Lucro Líquido ({horizonte_meses}m)", f"R$ {df_unif[col_lucro].sum():,.2f}")
+        st.markdown("#### ⏳ Se Tivesse Aplicado Há Exatamente 12 Meses (Posição Hoje)")
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Saldo Hoje Bruto (12m)", f"R$ {df_unif['Hoje Bruto 12m (R$)'].sum():,.2f}")
+        r2.metric("Impostos Pagos (12m)", f"R$ {df_unif['Impostos 12m (R$)'].sum():,.2f}")
+        r3.metric("Saldo Hoje Líquido (12m)", f"R$ {df_unif['Hoje Líq. 12m (R$)'].sum():,.2f}")
 
 with aba_pers:
     st.subheader("🎚️ Percentuais Personalizados com Sugestão por Perfil")
