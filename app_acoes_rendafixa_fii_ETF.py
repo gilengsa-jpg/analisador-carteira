@@ -877,9 +877,36 @@ with aba_resumo:
         else:
             perfil_padrao = st.session_state.get("perfil_selecionado", "Moderado")
             sug_padrao = calcular_pesos_sugeridos(itens_carteira, perfil_padrao)
+            assinatura_resumo = tuple(sorted(itens_carteira))
+            chave_ass_resumo = f"assinatura_carteira_{perfil_padrao}"
+
+            # Se houve inclusão/remoção de ativo na Carteira Unificada, redistribui na hora
+            if st.session_state.get(chave_ass_resumo) != assinatura_resumo:
+                for it, val_s in sug_padrao.items():
+                    st.session_state[f"pers_{it[0]}_{it[1]}_{perfil_padrao}"] = float(val_s)
+                st.session_state[chave_ass_resumo] = assinatura_resumo
+
+            pesos_raw = {}
             for it in itens_carteira:
                 chave_p = f"pers_{it[0]}_{it[1]}_{perfil_padrao}"
-                pesos[it] = float(st.session_state.get(chave_p, sug_padrao.get(it, 0.0)))
+                pesos_raw[it] = float(st.session_state.get(chave_p, sug_padrao.get(it, 0.0)))
+
+            # Normalização de segurança para garantir soma = 100% mesmo com edições parciais
+            soma_raw = sum(pesos_raw.values())
+            if soma_raw > 0 and abs(soma_raw - 100.0) > 0.05:
+                acc = 0.0
+                chaves_lista = list(pesos_raw.keys())
+                for i, it in enumerate(chaves_lista):
+                    if i < len(chaves_lista) - 1:
+                        p_norm = round((pesos_raw[it] / soma_raw) * 100.0, 2)
+                        pesos[it] = p_norm
+                        acc += p_norm
+                    else:
+                        pesos[it] = round(100.0 - acc, 2)
+            elif soma_raw <= 0:
+                pesos = sug_padrao.copy()
+            else:
+                pesos = pesos_raw
 
         linhas_unif = []
         for classe, nome in itens_carteira:
@@ -943,10 +970,22 @@ with aba_pers:
         st.info("Selecione ao menos um ativo na aba Carteira Unificada para personalizar os percentuais.")
     else:
         sugestao_ativos = calcular_pesos_sugeridos(itens_carteira, perfil_escolhido)
+        assinatura_atual = tuple(sorted(itens_carteira))
+        chave_assinatura = f"assinatura_carteira_{perfil_escolhido}"
+
+        # Detecta inclusão ou remoção de ativos e redistribui automaticamente para somar 100%
+        if st.session_state.get(chave_assinatura) != assinatura_atual:
+            for it, val_s in sugestao_ativos.items():
+                st.session_state[f"pers_{it[0]}_{it[1]}_{perfil_escolhido}"] = float(val_s)
+            st.session_state[chave_assinatura] = assinatura_atual
+
         if st.button("↩️ Restaurar Sugestão Automática do Perfil", key=f"reset_{perfil_escolhido}"):
             for it, val_s in sugestao_ativos.items():
                 st.session_state[f"pers_{it[0]}_{it[1]}_{perfil_escolhido}"] = float(val_s)
+            st.session_state[chave_assinatura] = assinatura_atual
             st.rerun()
+
+        st.caption("Ao incluir ou remover qualquer ativo na aba Carteira Unificada, os percentuais se redistribuem automaticamente para fechar em 100% conforme o perfil escolhido.")
 
         cols_pers = st.columns(min(len(itens_carteira), 4))
         pesos_pers = {}
@@ -997,6 +1036,11 @@ with aba_pers:
 
         df_pers_tab = pd.DataFrame(linhas_pers)
         st.dataframe(df_pers_tab, use_container_width=True, hide_index=True)
+        mp1, mp2, mp3, mp4 = st.columns(4)
+        mp1.metric("Capital Total Distribuído", f"R$ {df_pers_tab['Valor Alocado (R$)'].sum():,.2f}")
+        mp2.metric(f"Lucro Bruto ({horizonte_meses}m)", f"R$ {df_pers_tab[col_lucro_bruto].sum():,.2f}")
+        mp3.metric("Impostos (Venda Hoje)", f"R$ {df_pers_tab[col_desc_ir_hoje].sum():,.2f}")
+        mp4.metric(f"Lucro Líquido ({horizonte_meses}m)", f"R$ {df_pers_tab[col_lucro].sum():,.2f}")
 
 with aba_acoes:
     st.subheader("📈 Análise Completa das Ações BR")
