@@ -282,6 +282,39 @@ def extrair_df_ticker(raw_df, tk, n_tickers):
         return pd.DataFrame()
     return raw_df.dropna(how="all") if n_tickers == 1 else pd.DataFrame()
 
+
+def estimar_retorno_futuro_conservador(close_series, dy_est_pct, meses_ref, fator_prudencia=0.60, piso_aa=-8.0, teto_aa=12.0):
+    """
+    Calcula uma estimativa BEM CONSERVADORA de retorno futuro (% a.a.) com base na evolução
+    real dos últimos 12 meses:
+    - Mede o retorno real de 12 meses (preço hoje / preço há 12 meses - 1)
+    - Aplica fator de prudência (deságio conservador de 60% sobre ganhos positivos)
+    - Mantém piso/teto conservadores (padrão: -8% a +12% a.a.)
+    - Evita dupla contagem de dividendos quando já estão refletidos no preço ajustado
+    """
+    if close_series is None or close_series.empty or len(close_series) < 2:
+        return 4.0, 0.0
+    data_hoje = close_series.index[-1]
+    data_12m = data_hoje - pd.DateOffset(months=12)
+    pos = close_series.index.searchsorted(data_12m)
+    if pos >= len(close_series):
+        pos = len(close_series) - 1
+    p_12m = float(close_series.iloc[pos])
+    p_hoje = float(close_series.iloc[-1])
+    if p_12m <= 0:
+        return 4.0, 0.0
+
+    ret_12m_real = ((p_hoje / p_12m) - 1.0) * 100.0
+    # Deságio conservador apenas em altas (em quedas, preserva parte da cautela)
+    if ret_12m_real > 0:
+        ret_base_cons = ret_12m_real * fator_prudencia
+    else:
+        ret_base_cons = max(piso_aa, ret_12m_real * 0.50)
+
+    # Limita no teto/piso conservador (sem inflar com outliers de curto prazo)
+    ret_cons_aa = float(np.clip(ret_base_cons, piso_aa, teto_aa))
+    return ret_cons_aa, ret_12m_real
+
 def calcular_retroativo_12m_series(close_series, divs_series, cap_ref, aliq_gc, aliq_div, fx_series=None):
     """
     Simula aplicação feita há exatamente 12 meses (365 dias / 12 meses calendário)
@@ -423,9 +456,17 @@ def avaliar_acoes(tickers, w_fund, w_tend, w_risco, w_liq, block_ob, req_up, cap
                 pass
 
             dy_est = fund["DY (%)"] if not np.isnan(fund["DY (%)"]) else (1.5 if converter_usd else 3.0)
-            div_rs = cap_ref * ((1.0 + dy_est / 100.0) ** (meses_ref / 12.0) - 1.0)
+            # Projeção futura BEM CONSERVADORA baseada na evolução real dos últimos 12m sobre o capital ORIGINAL (cap_ref)
+            close_ref_cons = (close_unadj * fator_fx) if (converter_usd and not tk.endswith(".SA")) else close_unadj
+            ret_cons_aa, ret_12m_real = estimar_retorno_futuro_conservador(
+                close_ref_cons, dy_est, meses_ref, fator_prudencia=0.60, piso_aa=-8.0, teto_aa=12.0
+            )
+            # Separa parte de dividendos conservadora (até 6% a.a., evitando dupla contagem exagerada)
+            dy_cons = min(dy_est, 6.0)
+            div_rs = cap_ref * ((1.0 + dy_cons / 100.0) ** (meses_ref / 12.0) - 1.0)
             div_liq_proj = div_rs - max(0.0, div_rs) * (aliq_div_acao / 100.0)
-            gc_bruto = cap_ref * ((1.0 + (ret_a / 100.0)) ** (meses_ref / 12.0) - 1.0)
+            # Ganho de capital futuro conservador baseado exclusivamente no capital original (não no saldo de 12m atrás)
+            gc_bruto = cap_ref * ((1.0 + (ret_cons_aa / 100.0)) ** (meses_ref / 12.0) - 1.0)
             lucro_bruto_proj = div_rs + gc_bruto
             lucro_liq_rs = div_liq_proj + (gc_bruto - max(0.0, gc_bruto) * (aliq_gc_acao / 100.0))
 
@@ -459,6 +500,8 @@ def avaliar_acoes(tickers, w_fund, w_tend, w_risco, w_liq, block_ob, req_up, cap
                 "Hoje Bruto 12m (R$)": round(val_12m_bruto, 2),
                 "Impostos 12m (R$)": round(ir_12m_pago, 2),
                 "Hoje Líq. 12m (R$)": round(val_12m_liq, 2),
+                "Ret. Real 12m (%)": round(ret_12m_real, 2),
+                "Proj. Cons. (% a.a.)": round(ret_cons_aa, 2),
                 "P/L": round(fund["P/L"], 1) if not np.isnan(fund["P/L"]) else None,
                 "ROE (%)": round(fund["ROE (%)"], 1) if not np.isnan(fund["ROE (%)"]) else None,
                 "DY (%)": round(fund["DY (%)"], 1) if not np.isnan(fund["DY (%)"]) else None,
@@ -526,9 +569,13 @@ def avaliar_etfs(tickers, cap_ref, meses_ref, aliq_gc, aliq_div, fx_usd_brl):
 
             dy_ef = dy_12m if not np.isnan(dy_12m) else (0.0 if is_br else 1.5)
             aliq_div_ef = 0.0 if is_br else aliq_div
-            rend_bruto = cap_ref * ((1.0 + dy_ef / 100.0) ** (meses_ref / 12.0) - 1.0)
+            ret_cons_aa, ret_12m_real = estimar_retorno_futuro_conservador(
+                close_unadj * fator_fx, dy_ef, meses_ref, fator_prudencia=0.60, piso_aa=-6.0, teto_aa=10.0
+            )
+            dy_cons = min(dy_ef, 5.0)
+            rend_bruto = cap_ref * ((1.0 + dy_cons / 100.0) ** (meses_ref / 12.0) - 1.0)
             rend_liq = rend_bruto - max(0.0, rend_bruto) * (aliq_div_ef / 100.0)
-            gc_bruto = cap_ref * ((1.0 + ret_a / 100.0) ** (meses_ref / 12.0) - 1.0)
+            gc_bruto = cap_ref * ((1.0 + ret_cons_aa / 100.0) ** (meses_ref / 12.0) - 1.0)
             lucro_bruto_etf = rend_bruto + gc_bruto
             lucro_liq_etf = rend_liq + (gc_bruto - max(0.0, gc_bruto) * (aliq_gc / 100.0))
 
@@ -559,6 +606,8 @@ def avaliar_etfs(tickers, cap_ref, meses_ref, aliq_gc, aliq_div, fx_usd_brl):
                 "Hoje Bruto 12m (R$)": round(val_12m_bruto, 2),
                 "Impostos 12m (R$)": round(ir_12m_pago, 2),
                 "Hoje Líq. 12m (R$)": round(val_12m_liq, 2),
+                "Ret. Real 12m (%)": round(ret_12m_real, 2),
+                "Proj. Cons. (% a.a.)": round(ret_cons_aa, 2),
                 "Vol. Anual (%)": round(vol_a, 1),
                 "Drawdown 180d (%)": round(dd_180, 1),
                 "IFR (14d)": round(rsi, 1),
@@ -945,6 +994,11 @@ with aba_resumo:
         m3.metric("Impostos (Venda Hoje)", f"R$ {df_unif[col_desc_ir_hoje].sum():,.2f}")
         m4.metric("Líq. Venda Hoje", f"R$ {df_unif[col_venda_hoje].sum():,.2f}")
         m5.metric(f"Lucro Líquido ({horizonte_meses}m)", f"R$ {df_unif[col_lucro].sum():,.2f}")
+        st.info(
+            f"📌 **Base de Cálculo Separada:** a projeção dos próximos **{horizonte_meses} meses** considera apenas o "
+            f"**capital original de R$ {capital_total:,.2f}** (sem somar o lucro passado) e aplica critério **conservador** "
+            f"(60% do retorno real dos últimos 12m em altas, com teto de 12% a.a. em ações e 10% a.a. em ETFs)."
+        )
         st.markdown("#### ⏳ Se Tivesse Aplicado Há Exatamente 12 Meses (Posição Hoje)")
         r1, r2, r3 = st.columns(3)
         r1.metric("Saldo Hoje Bruto (12m)", f"R$ {df_unif['Hoje Bruto 12m (R$)'].sum():,.2f}")
