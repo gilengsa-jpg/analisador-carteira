@@ -37,6 +37,20 @@ import requests
 DEZENAS_POR_APOSTA = 9        # Cada aposta contém 9 dezenas (equivale a C(9,6) = 84 jogos simples)
 COMBINACOES_SIMPLES_POR_APOSTA = ncomb(DEZENAS_POR_APOSTA, 6)  # 84
 
+TABELA_VALORES_APOSTAS: Dict[int, float] = {
+    6: 6.00,
+    7: 42.00,
+    8: 168.00,
+    9: 504.00,
+    10: 1260.00,
+    11: 2772.00,
+    12: 5544.00,
+    13: 10296.00,
+    14: 18018.00,
+    15: 30030.00,
+    16: 48048.00,
+}
+
 CONFIG_PADRAO: Dict[str, object] = {
     "modo_janela": "auto",        # "auto" | "fixo" | "intervalo"
     "n_fixo": 500,                # Quantidade X de concursos anteriores quando modo_janela == "fixo"
@@ -50,7 +64,7 @@ CONFIG_PADRAO: Dict[str, object] = {
     "concurso_manual": "",        # Opcional: número do concurso quando informado manualmente
     "data_manual": "",            # Opcional: data do concurso (ex.: "28/12/2026") quando manual
     "usar_ultimo_se_vazio": True, # True = se "resultado" estiver vazio, confere contra o último concurso
-    "valor_aposta_simples": 5.00, # Valor de 1 aposta simples de 6 dezenas (R$). 9 dezenas = 84 * valor_aposta_simples
+    "valor_aposta_simples": 6.00, # Valor de 1 aposta simples de 6 dezenas (R$). 9 dezenas = 84 * R$ 6,00 = R$ 504,00
     "premio_quadra": 900.00,      # Prêmio unitário estimado/real da Quadra (4 acertos) em R$
     "premio_quina": 45000.00,     # Prêmio unitário estimado/real da Quina (5 acertos) em R$
     "premio_sena": 35000000.00,   # Prêmio unitário estimado/real da Sena (6 acertos) em R$
@@ -351,8 +365,8 @@ def conferir_e_calcular_9(
         return df_apostas, None
 
     res_set = set(resultado)
-    valor_simples = float(cfg.get("valor_aposta_simples", 5.0))
-    valor_aposta_9 = valor_simples * COMBINACOES_SIMPLES_POR_APOSTA
+    valor_simples = float(cfg.get("valor_aposta_simples", TABELA_VALORES_APOSTAS[6]))
+    valor_aposta_9 = TABELA_VALORES_APOSTAS.get(DEZENAS_POR_APOSTA, valor_simples * COMBINACOES_SIMPLES_POR_APOSTA) if valor_simples == TABELA_VALORES_APOSTAS[6] else valor_simples * COMBINACOES_SIMPLES_POR_APOSTA
     p_quadra = float(cfg.get("premio_quadra", 0.0))
     p_quina = float(cfg.get("premio_quina", 0.0))
     p_sena = float(cfg.get("premio_sena", 0.0))
